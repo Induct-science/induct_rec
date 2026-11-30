@@ -384,3 +384,76 @@ class TestRequestedSlots:
         vecs = np.eye(n)
         streams = self._streams(n=n)
         assert select_with_quota(scores, vecs, streams, k=6) == list(range(6))
+
+
+class TestTheCandidateMatrixKeepsItsPrecision:
+    """
+    2026-11-30. `rank_candidates` opened with
+    `V = np.asarray(candidate_vecs, dtype=float)` — float64 — while
+    `reader_relevance`, five lines below the call it makes, went out of its
+    way to keep whatever precision it was handed "because forcing it to
+    float64 here would copy the whole corpus on every call".
+
+    The host does hold the corpus in one float32 matrix. At Induct's 272,768
+    papers that opening line turned 419 MB into 838 MB on entry, and `V[idx]`
+    copied the widened array again at the gate. Its hourly cron was killed
+    with "used over 2Gi" on the one run in twenty-four that had a feed to
+    build, and nothing in the ranking wanted the extra digits: on 20,000
+    random unit vectors the largest score moved by 3.7e-08.
+
+    These are about the matrix a host owns, not about numpy.
+    """
+
+    @staticmethod
+    def _corpus(n=400, d=16, seed=0):
+        rng = np.random.default_rng(seed)
+        V = rng.normal(size=(n, d))
+        V /= np.linalg.norm(V, axis=1, keepdims=True)
+        user = rng.normal(size=d)
+        return user / np.linalg.norm(user), V
+
+    def test_a_float32_corpus_is_still_float32_at_the_selection_step(self, monkeypatch):
+        """
+        Caught where the second copy would be paid: the narrowed matrix handed
+        to the selection step. A widening anywhere above surfaces here as
+        float64, which is what the old opening line did.
+        """
+        from induct_rec import algorithm
+
+        seen = {}
+        real = algorithm.mmr_select
+
+        def recording(scores, vecs, k, lam=0.7):
+            seen["dtype"] = np.asarray(vecs).dtype
+            return real(scores, vecs, k, lam=lam)
+
+        monkeypatch.setattr(algorithm, "mmr_select", recording)
+        user, V = self._corpus()
+        rank_candidates(user.astype(np.float32), V.astype(np.float32),
+                        list(range(len(V))), k=10, mmr_lambda=0.8)
+        assert seen["dtype"] == np.float32
+
+    def test_float32_and_float64_choose_the_same_feed(self):
+        """
+        The question a reader would ask. Same corpus at both precisions, a
+        full page deep, through the gate and the diversifier.
+        """
+        user, V = self._corpus(n=2000, d=64, seed=7)
+        ids = list(range(len(V)))
+        kwargs = dict(k=90, mmr_lambda=0.8, min_similarity=0.0)
+        wide = rank_candidates(user, V, ids, **kwargs)
+        narrow = rank_candidates(user.astype(np.float32), V.astype(np.float32),
+                                 ids, **kwargs)
+        assert [i for i, _ in narrow] == [i for i, _ in wide]
+        assert np.allclose([s for _, s in narrow], [s for _, s in wide],
+                           atol=1e-5)
+
+    def test_a_matrix_of_whole_numbers_is_still_accepted(self):
+        """
+        The precision is the caller's, but only among floats: anything else
+        is widened to float32 rather than refused. A test fixture that hands
+        integers is the usual way this arrives.
+        """
+        V = np.array([[2, 0], [0, 2], [1, 1]])
+        out = rank_candidates(np.array([1, 0]), V, [10, 20, 30], k=3)
+        assert [i for i, _ in out][0] == 10
