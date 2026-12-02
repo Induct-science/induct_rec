@@ -730,6 +730,7 @@ def rank_candidates(
     cited_author_weight: float = 0.0,
     interest_vecs=None,
     interest_shares=None,
+    candidate_excluded=None,
 ):
     """
     The full recommendation pipeline, in one place, with explicit stages.
@@ -795,6 +796,17 @@ def rank_candidates(
     The score formula in stage 4 is untouched, and with no interests given the
     pipeline is exactly what it was.
 
+    `candidate_excluded` is a boolean per candidate, True for a row that must
+    never be returned — the reader's own papers, say. An excluded row is out
+    of the pool before the gate, so the result is **identical** to calling
+    this with those rows removed from every argument: it does not count
+    towards the gate's fallback, it is not scored, and MMR never sees it.
+
+    It exists so a host can hand over its whole corpus as it holds it rather
+    than copying the matrix to drop a handful of rows. Measured at Induct's
+    size on 2026-12-02 (297,198 x 384 float32), that copy was 456 MB per
+    call, made on every sign-up and every daily rescan.
+
     Returns [(paper_id, score)] with **strictly decreasing** scores. That is not
     cosmetic: the precompute path stores only (paper_id, score) and the serving
     route re-reads ORDER BY score DESC, so any ordering not encoded in the score
@@ -833,16 +845,26 @@ def rank_candidates(
     sims, nearest = reader_relevance(user_vec, V, interest_vecs)
     idx = np.arange(n)
 
+    # Excluded rows leave the pool here, as positions rather than as a copy of
+    # `V`. Everything below works through `idx`, so it sees exactly the pool
+    # it would have seen had the host removed them itself.
+    if candidate_excluded is not None:
+        excluded = np.asarray(candidate_excluded, dtype=bool)
+        if excluded.any():
+            idx = idx[~excluded]
+            if idx.size == 0:
+                return []
+
     # --- 2. the pool gate -------------------------------------------------
     if min_similarity is not None:
-        keep = sims >= min_similarity
+        keep = sims[idx] >= min_similarity
         # Never hand a reader an empty feed because their profile is unusual.
         # Falling back to the nearest candidates keeps the gate a preference
         # rather than a cliff.
         if keep.sum() >= k:
             idx = idx[keep]
         else:
-            idx = np.argsort(-sims)[: max(k, min(n, k))]
+            idx = idx[np.argsort(-sims[idx])[:k]]
 
     rel = sims[idx]
 

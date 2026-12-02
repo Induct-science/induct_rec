@@ -49,6 +49,12 @@ older single-pass function, kept as a fallback. The stages, in order:
 5. **Select** — reserved slots, with MMR diversification inside them, and the
    open positions dealt between the reader's interests.
 
+A host that holds its whole corpus in one matrix can pass it as it is and
+name the rows that must not come back — the reader's own papers, say — with
+`candidate_excluded`, one boolean per candidate. Those rows leave the pool
+before the gate, so the result is identical to removing them from every
+argument; it just does not copy the matrix to do it.
+
 ### A reader's interests
 
 One vector — the mean of everything a reader has written — describes somebody

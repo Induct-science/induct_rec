@@ -457,3 +457,95 @@ class TestTheCandidateMatrixKeepsItsPrecision:
         V = np.array([[2, 0], [0, 2], [1, 1]])
         out = rank_candidates(np.array([1, 0]), V, [10, 20, 30], k=3)
         assert [i for i, _ in out][0] == 10
+
+
+class TestExcludedRows:
+    """
+    `candidate_excluded` lets a host pass its whole corpus and name the rows
+    that must not come back, instead of copying the matrix without them —
+    456 MB a call at Induct's size on 2026-12-02. That is only acceptable if
+    the answer is **exactly** what removing the rows would have given, in
+    every stage that could tell the difference: the gate's fallback counts
+    its pool, MMR spaces against what it was given, and slots are filled
+    from what is left.
+    """
+
+    @staticmethod
+    def _world(n=1500, d=48, seed=3):
+        rng = np.random.default_rng(seed)
+        user = rng.normal(size=d).astype(np.float32)
+        user /= np.linalg.norm(user)
+        # Half the corpus leans towards the reader, so a gate has something
+        # to keep and something to drop.
+        V = rng.normal(size=(n, d)).astype(np.float32)
+        V[: n // 2] += 2.5 * user
+        V /= np.linalg.norm(V, axis=1, keepdims=True)
+        signals = dict(
+            candidate_years=rng.integers(1990, 2027, size=n).tolist(),
+            candidate_saliences=rng.exponential(30.0, size=n).tolist(),
+            candidate_credibilities=rng.exponential(50.0, size=n).tolist(),
+            candidate_is_induct=(rng.random(n) < 0.05).tolist(),
+            candidate_cited_author_strength=(rng.random(n) * (rng.random(n) < 0.1)).tolist(),
+        )
+        interests = rng.normal(size=(2, d)).astype(np.float32) + user
+        interests /= np.linalg.norm(interests, axis=1, keepdims=True)
+        # Excluded rows chosen among the most relevant, where removing them
+        # matters most.
+        excluded = np.zeros(n, dtype=bool)
+        excluded[np.argsort(-(V @ user))[:25:2]] = True
+        excluded[rng.choice(n, size=40, replace=False)] = True
+        return user, V, list(range(1000, 1000 + n)), signals, interests, excluded
+
+    @staticmethod
+    def _removed(V, ids, signals, excluded):
+        keep = ~excluded
+        return (V[keep], [i for i, x in zip(ids, excluded) if not x],
+                {name: [v for v, x in zip(col, excluded) if not x]
+                 for name, col in signals.items()})
+
+    @pytest.mark.parametrize("settings", [
+        dict(),                                                # no gate
+        dict(min_similarity=0.5),                              # gate holds
+        dict(min_similarity=0.999),                            # gate falls back
+        dict(min_similarity=0.5, mmr_lambda=0.8),
+        dict(min_similarity=0.5, mmr_lambda=0.8,
+             slot_pattern=DEFAULT_SLOT_PATTERN, induct_low_credibility_max=20.0),
+        dict(min_similarity=0.5, mmr_lambda=0.8, scoring="recency",
+             cited_author_weight=0.5, use_interests=True),
+    ])
+    def test_same_feed_as_removing_the_rows(self, settings):
+        settings = dict(settings)
+        user, V, ids, signals, interests, excluded = self._world()
+        if settings.pop("use_interests", False):
+            settings.update(interest_vecs=interests, interest_shares=[2, 1])
+
+        masked = rank_candidates(user, V, ids, k=90, **signals, **settings,
+                                 candidate_excluded=excluded)
+        V2, ids2, signals2 = self._removed(V, ids, signals, excluded)
+        removed = rank_candidates(user, V2, ids2, k=90, **signals2, **settings)
+
+        assert masked == removed
+        assert len(masked) == 90
+
+    def test_an_excluded_row_never_comes_back_even_through_the_fallback(self):
+        """The fallback reaches for the nearest rows; the reader's own are nearest."""
+        user, V, ids, signals, _, _ = self._world()
+        nearest = np.argsort(-(V @ user))[:30]
+        excluded = np.zeros(len(V), dtype=bool)
+        excluded[nearest] = True
+        out = rank_candidates(user, V, ids, k=20, min_similarity=0.999,
+                              candidate_excluded=excluded, **signals)
+        assert len(out) == 20
+        assert not {ids[i] for i in nearest} & {i for i, _ in out}
+
+    def test_excluding_everything_is_an_empty_feed(self):
+        user, V, ids, signals, _, _ = self._world(n=50)
+        assert rank_candidates(user, V, ids, k=10, **signals,
+                               candidate_excluded=np.ones(len(V), dtype=bool)) == []
+
+    def test_no_exclusions_changes_nothing(self):
+        user, V, ids, signals, _, _ = self._world()
+        for gate in (None, 0.5, 0.999):
+            assert rank_candidates(user, V, ids, k=50, min_similarity=gate, **signals,
+                                   candidate_excluded=np.zeros(len(V), dtype=bool)) \
+                == rank_candidates(user, V, ids, k=50, min_similarity=gate, **signals)
