@@ -731,6 +731,8 @@ def rank_candidates(
     interest_vecs=None,
     interest_shares=None,
     candidate_excluded=None,
+    candidate_ages=None,
+    recency_floor_years: float = 1.0,
 ):
     """
     The full recommendation pipeline, in one place, with explicit stages.
@@ -765,6 +767,23 @@ def rank_candidates(
       "recency"      — (1 + w*log1p(1/age)), no salience at all. Prefers a very
          relevant paper from this year over a famous one from 2011.
       "none"         — no recency term.
+
+    **What "age" is.** With only `candidate_years` it is whole years, floored
+    at one — so a paper from last week and one from last January are the same
+    age, and the term can tell this decade from the last but not this month
+    from last spring. A host that knows publication *dates* passes
+    `candidate_ages` instead: each candidate's age in years, as a fraction
+    (0.02 is a week), with NaN for "unknown", which like an unknown year means
+    no opinion rather than maximal age. Ages are floored at
+    `recency_floor_years`, and the floor is the whole of how strongly new work
+    is preferred: 1/age has no ceiling, so without one a paper from yesterday
+    would outscore anything by a factor in the tens on a term that is supposed
+    to break ties among papers that already fit. At the default of 1.0 the
+    newest paper gets exactly what it always got; at 0.25 a paper from the
+    last three months scores 1.76 times one a year old (recency_weight 2),
+    which is about what "this year, not a decade ago" was already worth.
+    Either way this is stage 4: it reorders what passed the gate and cannot
+    bring in what did not.
 
     `candidate_cited_author_strength` is the one term that is about *this
     reader* rather than about the paper: for each candidate, how strongly the
@@ -885,17 +904,26 @@ def rank_candidates(
     year_now = _dt.date.today().year
     factor = np.ones_like(rel)
 
-    if scoring in ("salience_age", "recency") and candidate_years is not None:
-        years = np.asarray([candidate_years[i] or 0 for i in idx], dtype=float)
-        ages = np.maximum(year_now - years, 1.0)
+    if scoring in ("salience_age", "recency") and (
+            candidate_years is not None or candidate_ages is not None):
+        if candidate_ages is not None:
+            raw = np.asarray(candidate_ages, dtype=float)[idx]
+            known = np.isfinite(raw)
+            # A date in the future is a paper dated ahead of its issue: new.
+            ages = np.maximum(np.where(known, raw, 1.0),
+                              max(float(recency_floor_years), 1e-6))
+        else:
+            years = np.asarray([candidate_years[i] or 0 for i in idx], dtype=float)
+            known = years > 0
+            ages = np.maximum(year_now - years, 1.0)
         if scoring == "salience_age" and candidate_saliences is not None:
             sal = np.maximum(np.asarray([candidate_saliences[i] or 0.0 for i in idx],
                                         dtype=float), 0.0)
             f = 1.0 + age_penalty_weight * np.log1p(sal / ages)
         else:
             f = 1.0 + recency_weight * np.log1p(1.0 / ages)
-        # Unknown year means no opinion, not maximal age.
-        factor = factor * np.where(years > 0, f, 1.0)
+        # Unknown age means no opinion, not maximal age.
+        factor = factor * np.where(known, f, 1.0)
 
     if candidate_credibilities is not None:
         creds = np.maximum(np.asarray([candidate_credibilities[i] or 0.0 for i in idx],

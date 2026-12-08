@@ -45,7 +45,10 @@ older single-pass function, kept as a fallback. The stages, in order:
 2. **Gate** — drop everything below `min_similarity`.
 3. **Rerank** (optional) — a seam for a cross-encoder; not in use.
 4. **Score** — similarity × recency × credibility × the reader's cited-author
-   factor.
+   factor. Recency is `1 + w·log1p(1/age)`. Age is whole years floored at one
+   unless the host passes `candidate_ages` (fractions of a year, from
+   publication dates), which are floored at `recency_floor_years` instead —
+   the floor is how new counts as new, and so how hard new work is pushed.
 5. **Select** — reserved slots, with MMR diversification inside them, and the
    open positions dealt between the reader's interests.
 
